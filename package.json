@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node verify.js",
+    "test": "node verify.js && node course-test.js",
     "dev": "vite",
     "build": "vite build --base=./"
   },

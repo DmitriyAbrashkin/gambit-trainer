@@ -1,4 +1,5 @@
 import { Chess } from "chess.js";
+import { createCourse } from "./course";
 import { Chessground } from "@lichess-org/chessground";
 import "@lichess-org/chessground/assets/chessground.base.css";
 import "@lichess-org/chessground/assets/chessground.brown.css";
@@ -129,7 +130,22 @@ const pages = [
   "Игра",
   "Анализ",
   "Статистика",
+  "Путь к 700",
 ];
+const course = createCourse({
+  s,
+  save,
+  date,
+  B,
+  I,
+  icons,
+  modal,
+  page,
+  sound,
+  nav,
+});
+let candidate = null,
+  checking = false;
 const day = () => s.days[date()] || 0;
 function streak() {
   let i = day() ? 0 : 1,
@@ -196,6 +212,9 @@ function pick() {
 const color = (x) => (x == "w" ? "white" : "black"),
   pair = (m) => [m.slice(0, 2), m.slice(2, 4)];
 function reset() {
+  course.destroy();
+  checking = false;
+  candidate = null;
   epoch++;
   worker?.terminate();
   worker = null;
@@ -209,10 +228,17 @@ function reset() {
   c = new Chess();
 }
 function page(m = mode) {
+  if ((m === 6) !== (location.hash === "#700"))
+    history.replaceState(
+      null,
+      "",
+      m === 6 ? "#700" : location.pathname + location.search,
+    );
   if (m != mode) filter = "";
   mode = m;
   reset();
   nav();
+  if (mode === 6) return course.map();
   if (mode == 5) return stats();
   if (mode === 0 || mode === 2) {
     task = pick();
@@ -365,10 +391,22 @@ function panel() {
       ["Новичок", "Любитель", "Клубный", "Мастер"][s.level] +
       " · Вы играете " +
       (side == "w" ? "белыми" : "чёрными") +
-      '</p><div class="moves">' +
+      "</p>" +
+      B(
+        "guard",
+        I("brain") + " Антизевок · " + (s.guard ? "вкл" : "выкл"),
+        "select",
+      ) +
+      '<div class="moves">' +
       (c.history().join(" ") || "Начальная позиция") +
       "</div><p>" +
       (feedback || end(c) || (busy ? "Движок думает…" : "Ваш ход")) +
+      (candidate && !checking
+        ? '</p><div class="actions">' +
+          B("change", "Изменить ход", "primary") +
+          B("commit", "Всё равно сыграть", "secondary") +
+          "</div><p>"
+        : "") +
       '</p><div class="actions">' +
       B("undo", I("rotate-ccw") + " Назад", "secondary") +
       B("review", "Разобрать", "primary") +
@@ -436,6 +474,7 @@ function finish(skip = false) {
     feedback = lessons[s.opening][2];
   } else {
     let [id, , , r, k] = task;
+    course.record(id, !dirty);
     s.seen.push(id);
     s.seen = s.seen.slice(-600);
     let a = (s.scores[k] ??= [0, 0]);
@@ -478,6 +517,10 @@ function play(from, to, promotion) {
   let m = c.move({ from, to, promotion });
   sound();
   if (mode == 3) {
+    if (s.guard && !c.isCheckmate()) {
+      c.undo();
+      return guardMove(m);
+    }
     s.game = c.history();
     save();
     return bot();
@@ -492,6 +535,10 @@ function play(from, to, promotion) {
   if (m.san != new Chess(m.before).move(line[pos]).san && !c.isCheckmate()) {
     c.undo();
     dirty = true;
+    if (mode !== 1) {
+      course.record(task[0], false);
+      save();
+    }
     feedback =
       mode == 1
         ? "В этом варианте другой ход. Попробуйте ещё."
@@ -540,7 +587,7 @@ function engine(g, depth, cb) {
     if (data == "uciok") {
       w.postMessage(
         "setoption name Skill Level value " +
-          (mode == 3 ? [0, 4, 10, 19][s.level] : 20),
+          (mode == 3 && !checking ? [0, 4, 10, 19][s.level] : 20),
       );
       w.postMessage("position fen " + g.fen());
       w.postMessage("go depth " + depth);
@@ -565,6 +612,43 @@ function engine(g, depth, cb) {
     w.postMessage("position fen " + g.fen());
     w.postMessage("go depth " + depth);
   } else w.postMessage("uci");
+}
+function acceptMove() {
+  if (!candidate) return;
+  c.move(candidate.san);
+  candidate = null;
+  feedback = "";
+  checking = false;
+  worker?.terminate();
+  worker = null;
+  s.game = c.history();
+  save();
+  bot();
+}
+function guardMove(m) {
+  candidate = m;
+  checking = busy = true;
+  feedback = "Проверяю ход " + m.san + "…";
+  draw();
+  engine(new Chess(m.before), 10, (best) => {
+    if (best.m?.san === m.san) return acceptMove();
+    const after = new Chess(m.after);
+    engine(after, 10, (res) => {
+      if (best.score + res.score < 150 && !res.m?.san.includes("#"))
+        return acceptMove();
+      checking = false;
+      feedback =
+        "После " +
+        m.san +
+        " " +
+        (res.m
+          ? "соперник может сыграть " + res.m.san + " (" + reason(res.m) + ")."
+          : "возникает ничья.") +
+        " Проверьте другой ход.";
+      draw();
+      ground.setAutoShapes([{ orig: m.from, dest: m.to, brush: "red" }]);
+    });
+  });
 }
 function bot() {
   busy = !c.isGameOver() && c.turn() != side;
@@ -795,7 +879,12 @@ document.addEventListener("pointerdown", () => {
 document.onclick = (e) => {
   let id = e.target.closest("button")?.dataset.id;
   if (!id) return;
+  if (id.startsWith("path:save")) {
+    for (let field of document.querySelectorAll(".entry input"))
+      if (!field.reportValidity()) return;
+  }
   $("dialog").close();
+  if (id.startsWith("path:")) return course.act(id.slice(5));
   if (id.startsWith("nav")) return page(+id.at(-1));
   if (id.startsWith("move")) return seek(+id.slice(4));
   if (id.startsWith("promote")) return play(...pending, id.at(-1));
@@ -867,6 +956,10 @@ document.onclick = (e) => {
     case "hint":
       if (busy) return;
       dirty = true;
+      if (mode !== 1) {
+        course.record(task[0], false);
+        save();
+      }
       hint++;
       let m = expected();
       feedback =
@@ -888,6 +981,17 @@ document.onclick = (e) => {
       break;
     case "next":
       page();
+      break;
+    case "change":
+      page(3);
+      break;
+    case "commit":
+      acceptMove();
+      break;
+    case "guard":
+      s.guard = !s.guard;
+      save();
+      page(3);
       break;
     case "new":
       modal(
@@ -917,6 +1021,7 @@ document.onclick = (e) => {
       page();
       break;
     case "undo":
+      if (candidate) return page(3);
       if (s.game.length > (side == "b" ? 1 : 0)) {
         s.game.splice(busy ? -1 : -2);
         save();
@@ -963,7 +1068,10 @@ document.onclick = (e) => {
       break;
   }
 };
-page();
+window.addEventListener("hashchange", () =>
+  page(location.hash === "#700" ? 6 : 0),
+);
+page(location.hash === "#700" ? 6 : 0);
 function fit() {
   document.documentElement.style.setProperty(
     "--unit",
